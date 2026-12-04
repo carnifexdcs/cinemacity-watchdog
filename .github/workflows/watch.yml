@@ -3,17 +3,21 @@ name: Cinema City watchdog
 # Checks the Cinema City schedule and, when new Dune: Part Three showtimes
 # appear in IMAX, opens an issue (GitHub then sends an email and a push to the app).
 #
-# How it keeps running: GitHub's own scheduler ("schedule" below) proved far too
-# unreliable for this - its runs arrive hours late or not at all. So every run
-# queues the next one itself: after the check, the "next" job waits about
-# 10 minutes (the wait timer on the "ten-minute-wait" environment, which uses no
-# runner time) and then starts this workflow again. The hourly cron line is only
-# a backup that restarts the chain if it ever breaks.
+# How it keeps running: GitHub's own scheduler ("schedule" below) starts a check
+# every 5 minutes. GitHub treats that as a target, not a promise: on a busy day
+# checks arrive 10-20 minutes apart and a few are skipped. An earlier version had
+# every run start the next one itself to get an exact 10-minute rhythm, but
+# GitHub Actions was switched off for the whole repo two days later (19 Nov 2026)
+# and nothing ran for two weeks, so the workflow no longer restarts itself.
+#
+# If Actions is switched off for the repo, nothing here can run or warn you.
+# Check: Settings > Actions > General > "Allow all actions".
 #
 # To stop it: Actions > Cinema City watchdog > "..." menu > Disable workflow.
 on:
   schedule:
-    - cron: "17 * * * *"
+    # Minutes 3, 8, 13 ... 58: off the top of the hour, when GitHub is busiest.
+    - cron: "3-59/5 * * * *"
   workflow_dispatch:
     inputs:
       force_report:
@@ -28,7 +32,6 @@ on:
 permissions:
   contents: write
   issues: write
-  actions: write
 
 jobs:
   check:
@@ -140,8 +143,8 @@ jobs:
           echo "::error::Pushing the state failed."
           exit 1
       - name: Raise or clear the check-failed warning
-        # Runs started by the chain belong to the Actions bot, so GitHub would not
-        # notify anyone when one fails. This opens one issue (assigned to the owner,
+        # GitHub does not reliably notify anyone when a scheduled run fails. This
+        # opens one issue (assigned to the owner,
         # so it reaches the phone) when a check fails and closes it when checks work
         # again. Only one is open at a time, so a long outage means one alert.
         if: ${{ !cancelled() }}
@@ -162,56 +165,3 @@ jobs:
           elif [ -n "$open" ]; then
             gh issue close "$open" --comment "Recovered: the latest check succeeded."
           fi
-
-  next:
-    name: Queue the next check
-    needs: check
-    # Runs after a failed check too, so one bad check does not stop the chain.
-    # Cancelling a run does stop it.
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    # The environment's 10-minute wait timer is the pause between checks.
-    environment:
-      name: ten-minute-wait
-      deployment: false
-    steps:
-      - name: Start the next check
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          # Stop quietly if the workflow has been disabled.
-          state=$(gh api "repos/$GH_REPO/actions/workflows/watch.yml" --jq .state)
-          if [ "$state" != "active" ]; then
-            echo "Workflow is $state, not queuing another check."
-            exit 0
-          fi
-
-          # Safety net: never loop faster than about every 10 minutes, even if the
-          # environment's wait timer is removed (then this waits on the runner instead).
-          started=$(gh api "repos/$GH_REPO/actions/runs/$GITHUB_RUN_ID" --jq .run_started_at)
-          elapsed=$(( $(date +%s) - $(date -d "$started" +%s) ))
-          if [ "$elapsed" -lt 540 ]; then
-            sleep $(( 540 - elapsed ))
-          fi
-
-          # If a newer run is already under way (a manual run or the backup cron),
-          # it carries the chain on, so do not start a second one.
-          newer=$(gh api "repos/$GH_REPO/actions/workflows/watch.yml/runs?per_page=20" \
-            --jq "[.workflow_runs[] | select(.run_number > $GITHUB_RUN_NUMBER and .status != \"completed\")] | length")
-          if [ "$newer" -gt 0 ]; then
-            echo "A newer run is already under way, leaving the next check to it."
-            exit 0
-          fi
-
-          # Keep trying for about 10 minutes, so a short GitHub hiccup does not end the chain.
-          for attempt in 1 2 3 4 5 6 7 8 9 10; do
-            if gh workflow run watch.yml --ref "$GITHUB_REF_NAME"; then
-              echo "Next check queued."
-              exit 0
-            fi
-            sleep 60
-          done
-          echo "::error::Could not queue the next check."
-          exit 1
